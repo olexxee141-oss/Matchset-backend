@@ -316,6 +316,10 @@ app.get('/api/communities/:slug', async (req, res, next) => {
       members: membersResult.rows,
       matches,
       leaderboard: buildCommunityLeaderboard(leaderboardResult.rows),
+      guestLeaderboard: buildCommunityLeaderboard(leaderboardResult.rows, { includeGuests: true }).filter((row) => {
+        const participant = leaderboardResult.rows.flatMap((match: any) => match.teams as Array<{ players: Array<{ id: string; participantType?: string }> }>).flatMap((team) => team.players).find((player) => player.id === row.memberId);
+        return participant?.participantType === 'GUEST';
+      }),
       tournaments,
       access: await communityAccess(community.id, req),
     });
