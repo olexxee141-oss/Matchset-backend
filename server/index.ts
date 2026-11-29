@@ -3,7 +3,7 @@ import { existsSync } from 'node:fs';
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { createAuthRouter } from './auth/authRouter.js';
 import { createRecoveryEmailProvider } from './email/recoveryEmailProvider.js';
@@ -100,6 +100,11 @@ const tournamentGroupsSchema = z.object({
 });
 const tournamentUpdateSchema = tournamentGroupsSchema.omit({ name: true });
 
+
+async function getDatabaseNow(client: PoolClient): Promise<Date> {
+  const result = await client.query('SELECT NOW() AS now');
+  return new Date(result.rows[0].now);
+}
 
 function hashToken(token: string) {
   return createHash('sha256').update(token).digest('hex');
@@ -387,8 +392,9 @@ app.post('/api/sessions/:slug/matchday/goal', async (req, res, next) => {
     if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before recording goals.' }); }
     if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can record goals.' }); }
     const state = session.matchday_state as RotationState;
-    if (remainingTimeMs(state) <= 0) {
-      const expired = expireRotationTimer(state);
+    const now = await getDatabaseNow(client);
+    if (remainingTimeMs(state, now) <= 0) {
+      const expired = expireRotationTimer(state, now);
       const updated = await client.query('UPDATE match_sessions SET matchday_state=$1 WHERE slug=$2 RETURNING *', [JSON.stringify(expired), req.params.slug]);
       await client.query('COMMIT');
       return res.json({ session: publicSession(updated.rows[0]), timerExpired: true });
@@ -403,7 +409,7 @@ app.post('/api/sessions/:slug/matchday/goal', async (req, res, next) => {
     const nextState = recordRotationGoal(state, {
       teamId: input.teamId, scorerId: scorer.id, scorerName: scorer.name,
       assisterId: assister?.id ?? null, assisterName: assister?.name ?? null,
-    });
+    }, now);
     const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
     await client.query('COMMIT');
     res.json({ session: publicSession(updated.rows[0]) });
@@ -425,15 +431,16 @@ app.post('/api/sessions/:slug/matchday/timer', async (req, res, next) => {
     if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before controlling its timer.' }); }
     if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can control its timer.' }); }
     let nextState = session.matchday_state as RotationState;
-    if (remainingTimeMs(nextState) <= 0) {
-      nextState = expireRotationTimer(nextState);
+    const now = await getDatabaseNow(client);
+    if (remainingTimeMs(nextState, now) <= 0) {
+      nextState = expireRotationTimer(nextState, now);
       const expired = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
       await client.query('COMMIT');
       return res.json({ session: publicSession(expired.rows[0]), timerExpired: true });
     }
-    if (input.action === 'PAUSE') nextState = pauseRotationTimer(nextState);
-    if (input.action === 'RESUME') nextState = resumeRotationTimer(nextState);
-    if (input.action === 'TICK') nextState = expireRotationTimer(nextState);
+    if (input.action === 'PAUSE') nextState = pauseRotationTimer(nextState, now);
+    if (input.action === 'RESUME') nextState = resumeRotationTimer(nextState, now);
+    if (input.action === 'TICK') nextState = expireRotationTimer(nextState, now);
     const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
     await client.query('COMMIT');
     res.json({ session: publicSession(updated.rows[0]) });
@@ -456,9 +463,10 @@ app.post('/api/sessions/:slug/matchday/result', async (req, res, next) => {
     if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can record results.' }); }
     if (input.outcome !== 'DRAW') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Wins are determined by the goal target or timer. Only an organiser-declared draw is available here.' }); }
     const currentState = session.matchday_state as RotationState;
-    const nextState = remainingTimeMs(currentState) <= 0
-      ? expireRotationTimer(currentState)
-      : recordRotationResult(currentState, input.outcome);
+    const now = await getDatabaseNow(client);
+    const nextState = remainingTimeMs(currentState, now) <= 0
+      ? expireRotationTimer(currentState, now)
+      : recordRotationResult(currentState, input.outcome, now.toISOString());
     const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
     await client.query('COMMIT');
     res.json({ session: publicSession(updated.rows[0]) });
@@ -821,9 +829,10 @@ app.post('/api/communities/:slug/matches/:matchId/rotation/result', async (req, 
     if (!match.rotation_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This match does not have a rotation session.' }); }
     if (input.outcome !== 'DRAW') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Wins are determined by the goal target or timer. Only an organiser-declared draw is available here.' }); }
     const currentState = match.rotation_state as RotationState;
-    const nextState = remainingTimeMs(currentState) <= 0
-      ? expireRotationTimer(currentState)
-      : recordRotationResult(currentState, input.outcome as RotationOutcome);
+    const now = await getDatabaseNow(client);
+    const nextState = remainingTimeMs(currentState, now) <= 0
+      ? expireRotationTimer(currentState, now)
+      : recordRotationResult(currentState, input.outcome as RotationOutcome, now.toISOString());
     const updated = await client.query(
       'UPDATE community_matches SET rotation_state=$1 WHERE id=$2 RETURNING id, title, teams, winning_team_id, rotation_state, created_at, completed_at',
       [JSON.stringify(nextState), match.id],
@@ -850,8 +859,9 @@ app.post('/api/communities/:slug/matches/:matchId/rotation/goal', async (req, re
     if (!tokenMatches(input.resultToken, match.result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the match organiser can record goals.' }); }
     if (!match.rotation_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This match does not have a rotation session.' }); }
     const state = match.rotation_state as RotationState;
-    if (remainingTimeMs(state) <= 0) {
-      const expired = expireRotationTimer(state);
+    const now = await getDatabaseNow(client);
+    if (remainingTimeMs(state, now) <= 0) {
+      const expired = expireRotationTimer(state, now);
       const updated = await client.query('UPDATE community_matches SET rotation_state=$1 WHERE id=$2 RETURNING id,title,teams,winning_team_id,rotation_state,created_at,completed_at', [JSON.stringify(expired), match.id]);
       await client.query('COMMIT');
       return res.json({ match: updated.rows[0], timerExpired: true });
@@ -866,7 +876,7 @@ app.post('/api/communities/:slug/matches/:matchId/rotation/goal', async (req, re
     const nextState = recordRotationGoal(state, {
       teamId: input.teamId, scorerId: scorer.id, scorerName: scorer.name,
       assisterId: assister?.id ?? null, assisterName: assister?.name ?? null,
-    });
+    }, now);
     const updated = await client.query('UPDATE community_matches SET rotation_state=$1 WHERE id=$2 RETURNING id,title,teams,winning_team_id,rotation_state,created_at,completed_at', [JSON.stringify(nextState), match.id]);
     await client.query('COMMIT');
     res.json({ match: updated.rows[0] });
@@ -890,8 +900,9 @@ app.post('/api/communities/:slug/matches/:matchId/rotation/timer', async (req, r
     if (!tokenMatches(input.resultToken, match.result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the match organiser can control its timer.' }); }
     if (!match.rotation_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This match does not have a rotation session.' }); }
     let nextState = match.rotation_state as RotationState;
-    if (remainingTimeMs(nextState) <= 0) {
-      nextState = expireRotationTimer(nextState);
+    const now = await getDatabaseNow(client);
+    if (remainingTimeMs(nextState, now) <= 0) {
+      nextState = expireRotationTimer(nextState, now);
       const expired = await client.query('UPDATE community_matches SET rotation_state=$1 WHERE id=$2 RETURNING id,title,teams,winning_team_id,rotation_state,created_at,completed_at', [JSON.stringify(nextState), match.id]);
       await client.query('COMMIT');
       return res.json({ match: expired.rows[0], timerExpired: true });
