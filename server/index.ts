@@ -301,11 +301,12 @@ app.get('/api/communities/:slug', async (req, res, next) => {
     const found = await pool.query('SELECT id, slug, name, created_at FROM communities WHERE slug=$1', [req.params.slug]);
     if (!found.rowCount) return res.status(404).json({ error: 'Community not found.' });
     const community = found.rows[0];
-    const [membersResult, matchesResult, leaderboardResult, tournaments] = await Promise.all([
+    const [membersResult, matchesResult, leaderboardResult, tournaments, guestsResult] = await Promise.all([
       pool.query("SELECT id, display_name AS name, member_code AS \"memberCode\", joined_at, role FROM community_members WHERE community_id=$1 ORDER BY display_name, member_code", [community.id]),
       pool.query('SELECT id, title, teams, winning_team_id, rotation_state, created_at, completed_at FROM community_matches WHERE community_id=$1 ORDER BY created_at DESC LIMIT 100', [community.id]),
       pool.query('SELECT teams, winning_team_id, rotation_state FROM community_matches WHERE community_id=$1 AND (completed_at IS NOT NULL OR rotation_state IS NOT NULL)', [community.id]),
       readTournaments(community.id),
+      pool.query("SELECT id, display_name AS name, created_at AS \\\"createdAt\\\" FROM community_guests WHERE community_id=$1 AND status='ACTIVE' ORDER BY display_name, created_at", [community.id]),
     ]);
     const matches = matchesResult.rows.map((row) => ({
       id: row.id, title: row.title, teams: row.teams, winningTeamId: row.winning_team_id, rotationState: row.rotation_state,
@@ -314,6 +315,7 @@ app.get('/api/communities/:slug', async (req, res, next) => {
     res.json({
       community: { slug: community.slug, name: community.name, createdAt: community.created_at },
       members: membersResult.rows,
+      guests: guestsResult.rows,
       matches,
       leaderboard: buildCommunityLeaderboard(leaderboardResult.rows),
       guestLeaderboard: buildCommunityLeaderboard(leaderboardResult.rows, { includeGuests: true }).filter((row) => {
