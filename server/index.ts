@@ -242,7 +242,7 @@ export async function processExpiredMatchdayTimers(): Promise<number> {
         ' AND ' + target.stateColumn + "->>'timerStartedAt' IS NOT NULL" +
         ' AND (' + target.stateColumn + "->>'timerStartedAt')::timestamptz" +
         ' + make_interval(secs => COALESCE((' + target.stateColumn + "->>'durationSeconds')::integer, 600)) <= $1" +
-        ' ORDER BY (' + target.stateColumn + "->>'timerStartedAt')::timestamptz" +
+        ' ORDER BY ' + target.stateColumn + "->>'timerStartedAt'" +
         ' LIMIT 100 FOR UPDATE SKIP LOCKED';
       const clock = await client.query('SELECT NOW() AS now');
       const databaseNow = new Date(clock.rows[0].now);
