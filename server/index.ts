@@ -118,6 +118,8 @@ function publicSession(row: any) {
     sets: row.sets,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    matchdayTeams: row.matchday_teams ?? null,
+    rotationState: row.matchday_state ?? null,
   };
 }
 function normalizeName(name: string) {
@@ -240,6 +242,177 @@ app.post('/api/sessions', async (req, res, next) => {
   } catch (error) { next(error); }
 });
 
+const matchdayStartSchema = z.object({
+  editToken: z.string().min(20),
+  goalsToWin: z.number().int().min(1).max(5).default(1),
+  durationMinutes: z.number().int().min(1).max(60).default(10),
+});
+const sessionGoalSchema = z.object({
+  resultToken: z.string().min(20),
+  teamId: z.number().int().positive(),
+  scorerId: z.string().uuid(),
+  assisterId: z.string().uuid().nullable().optional(),
+});
+const sessionTimerSchema = z.object({ resultToken: z.string().min(20), action: z.enum(['PAUSE', 'RESUME', 'TICK']) });
+const sessionOutcomeSchema = z.object({ resultToken: z.string().min(20), outcome: z.enum(['TEAM_A_WIN', 'TEAM_B_WIN', 'DRAW']) });
+const sessionUndoSchema = z.object({ resultToken: z.string().min(20) });
+
+// Standalone arrangements use the same rotation domain logic as community matches.
+// Their participant IDs are session-scoped UUIDs and never imply community membership.
+app.post('/api/sessions/:slug/matchday', async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const input = matchdayStartSchema.parse(req.body);
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM match_sessions WHERE slug=$1 FOR UPDATE', [req.params.slug]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'This set could not be found.' }); }
+    const session = found.rows[0];
+    if (!tokenMatches(input.editToken, session.edit_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the creator can start this matchday.' }); }
+    if (session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'This matchday has already started.' }); }
+    const sets = session.sets as Array<{ id: number; players: string[] }>;
+    if (!Array.isArray(sets) || sets.length < 2) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Create at least two sets before starting a matchday.' }); }
+    const idsByName = new Map<string, string[]>();
+    for (const name of session.players as string[]) {
+      const ids = idsByName.get(name) ?? [];
+      ids.push(randomUUID());
+      idsByName.set(name, ids);
+    }
+    const teams = sets.map((set) => ({
+      id: set.id,
+      players: set.players.map((name) => {
+        const ids = idsByName.get(name);
+        const id = ids?.shift();
+        if (!id) throw new Error('The saved sets do not match the session player list. Recreate this arrangement before starting a matchday.');
+        return { id, name, participantType: 'SESSION_PLAYER' as const };
+      }),
+    }));
+    const resultToken = randomBytes(32).toString('base64url');
+    const rotationState = createRotationState(teams.map((team) => team.id), {
+      goalsToWin: input.goalsToWin,
+      durationSeconds: input.durationMinutes * 60,
+    });
+    const updated = await client.query(
+      'UPDATE match_sessions SET matchday_teams=$1, matchday_state=$2, matchday_result_token_hash=$3, updated_at=NOW() WHERE slug=$4 RETURNING *',
+      [JSON.stringify(teams), JSON.stringify(rotationState), hashToken(resultToken), req.params.slug],
+    );
+    await client.query('COMMIT');
+    res.status(201).json({
+      session: publicSession(updated.rows[0]),
+      match: { id: session.slug, title: session.name, teams, rotationState, createdAt: session.created_at },
+      resultToken,
+    });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof Error && error.message.includes('Two active')) return res.status(400).json({ error: error.message });
+    next(error);
+  } finally { client.release(); }
+});
+
+app.post('/api/sessions/:slug/matchday/goal', async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const input = sessionGoalSchema.parse(req.body);
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM match_sessions WHERE slug=$1 FOR UPDATE', [req.params.slug]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'This set could not be found.' }); }
+    const session = found.rows[0];
+    if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before recording goals.' }); }
+    if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can record goals.' }); }
+    const state = session.matchday_state as RotationState;
+    if (remainingTimeMs(state) <= 0) {
+      const expired = expireRotationTimer(state);
+      const updated = await client.query('UPDATE match_sessions SET matchday_state=$1 WHERE slug=$2 RETURNING *', [JSON.stringify(expired), req.params.slug]);
+      await client.query('COMMIT');
+      return res.json({ session: publicSession(updated.rows[0]), timerExpired: true });
+    }
+    const team = (session.matchday_teams as Array<{ id: number; players: Array<{ id: string; name: string }> }>).find((item) => item.id === input.teamId);
+    if (!team || !state.activeTeamIds.includes(input.teamId)) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Goals can only be assigned to one of the active teams.' }); }
+    const scorer = team.players.find((player) => player.id === input.scorerId);
+    if (!scorer) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'The scorer must belong to the scoring team.' }); }
+    const assister = input.assisterId ? team.players.find((player) => player.id === input.assisterId) : undefined;
+    if (input.assisterId && !assister) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'The assister must belong to the scoring team.' }); }
+    if (input.assisterId === input.scorerId) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'A player cannot assist their own goal.' }); }
+    const nextState = recordRotationGoal(state, {
+      teamId: input.teamId, scorerId: scorer.id, scorerName: scorer.name,
+      assisterId: assister?.id ?? null, assisterName: assister?.name ?? null,
+    });
+    const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
+    await client.query('COMMIT');
+    res.json({ session: publicSession(updated.rows[0]) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof Error && (error.message.includes('not active') || error.message.includes('active teams') || error.message.includes('assist'))) return res.status(409).json({ error: error.message });
+    next(error);
+  } finally { client.release(); }
+});
+
+app.post('/api/sessions/:slug/matchday/timer', async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const input = sessionTimerSchema.parse(req.body);
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM match_sessions WHERE slug=$1 FOR UPDATE', [req.params.slug]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'This set could not be found.' }); }
+    const session = found.rows[0];
+    if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before controlling its timer.' }); }
+    if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can control its timer.' }); }
+    let nextState = session.matchday_state as RotationState;
+    if (input.action === 'PAUSE') nextState = pauseRotationTimer(nextState);
+    if (input.action === 'RESUME') nextState = resumeRotationTimer(nextState);
+    if (input.action === 'TICK') nextState = expireRotationTimer(nextState);
+    const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
+    await client.query('COMMIT');
+    res.json({ session: publicSession(updated.rows[0]) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof Error && error.message.includes('not active')) return res.status(409).json({ error: error.message });
+    next(error);
+  } finally { client.release(); }
+});
+
+app.post('/api/sessions/:slug/matchday/result', async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const input = sessionOutcomeSchema.parse(req.body);
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM match_sessions WHERE slug=$1 FOR UPDATE', [req.params.slug]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'This set could not be found.' }); }
+    const session = found.rows[0];
+    if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before recording results.' }); }
+    if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can record results.' }); }
+    if (input.outcome !== 'DRAW') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Wins are determined by the goal target or timer. Only an organiser-declared draw is available here.' }); }
+    const nextState = recordRotationResult(session.matchday_state as RotationState, input.outcome);
+    const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
+    await client.query('COMMIT');
+    res.json({ session: publicSession(updated.rows[0]) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof Error && (error.message.includes('not active') || error.message.includes('Two active'))) return res.status(409).json({ error: error.message });
+    next(error);
+  } finally { client.release(); }
+});
+
+app.post('/api/sessions/:slug/matchday/undo', async (req, res, next) => {
+  const client = await pool.connect();
+  try {
+    const input = sessionUndoSchema.parse(req.body);
+    await client.query('BEGIN');
+    const found = await client.query('SELECT * FROM match_sessions WHERE slug=$1 FOR UPDATE', [req.params.slug]);
+    if (!found.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'This set could not be found.' }); }
+    const session = found.rows[0];
+    if (!session.matchday_state) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Start the matchday before undoing results.' }); }
+    if (!tokenMatches(input.resultToken, session.matchday_result_token_hash)) { await client.query('ROLLBACK'); return res.status(403).json({ error: 'Only the matchday organiser can undo results.' }); }
+    const nextState = undoRotationResult(session.matchday_state as RotationState);
+    const updated = await client.query('UPDATE match_sessions SET matchday_state=$1, updated_at=NOW() WHERE slug=$2 RETURNING *', [JSON.stringify(nextState), req.params.slug]);
+    await client.query('COMMIT');
+    res.json({ session: publicSession(updated.rows[0]) });
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    if (error instanceof Error && error.message.includes('no result')) return res.status(409).json({ error: error.message });
+    next(error);
+  } finally { client.release(); }
+});
+
 app.get('/api/sessions/:slug', async (req, res, next) => {
   try {
     const result = await pool.query('SELECT * FROM match_sessions WHERE slug = $1', [req.params.slug]);
@@ -255,6 +428,7 @@ app.put('/api/sessions/:slug', async (req, res, next) => {
     const found = await pool.query('SELECT * FROM match_sessions WHERE slug = $1', [req.params.slug]);
     if (!found.rowCount) return res.status(404).json({ error: 'This set could not be found.' });
     if (!tokenMatches(input.editToken, found.rows[0].edit_token_hash)) return res.status(403).json({ error: 'Only the creator can edit this set.' });
+    if (found.rows[0].matchday_state) return res.status(409).json({ error: 'This arrangement is locked because its matchday has started.' });
     const names = input.players.map((name) => name.trim());
     if (names.some((name) => !name)) return res.status(400).json({ error: 'Player names cannot be empty.' });
     const sets = distributePlayers(names, input.playersPerSet);
