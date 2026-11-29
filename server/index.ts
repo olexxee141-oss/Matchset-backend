@@ -219,6 +219,72 @@ async function readTournaments(communityId: string): Promise<Array<{ id: string;
   return [...tournaments.values()];
 }
 
+type ExpirableMatchdayRow = { id: string; slug?: string; rotation_state?: RotationState; matchday_state?: RotationState };
+
+export async function processExpiredMatchdayTimers(now = new Date()): Promise<number> {
+  const targets = [
+    { table: 'community_matches', key: 'id', stateColumn: 'rotation_state', updatedAt: '' },
+    { table: 'match_sessions', key: 'slug', stateColumn: 'matchday_state', updatedAt: ', updated_at=NOW()' },
+  ] as const;
+  let expiredCount = 0;
+
+  for (const target of targets) {
+    const client = await pool.connect();
+    try {
+      await client.query('BEGIN');
+      const sql = 'SELECT ' + target.key + ', ' + target.stateColumn +
+        ' FROM ' + target.table +
+        " WHERE " + target.stateColumn + "->>'status'='ACTIVE'" +
+        ' AND ' + target.stateColumn + "->>'timerPausedAt' IS NULL" +
+        ' AND ' + target.stateColumn + "->>'timerStartedAt' IS NOT NULL" +
+        ' AND (' + target.stateColumn + "->>'timerStartedAt')::timestamptz" +
+        ' + make_interval(secs => COALESCE((' + target.stateColumn + "->>'durationSeconds')::integer, 600)) <= $1" +
+        ' ORDER BY (' + target.stateColumn + "->>'timerStartedAt')::timestamptz" +
+        ' LIMIT 100 FOR UPDATE SKIP LOCKED';
+      const due = await client.query<ExpirableMatchdayRow>(sql, [now]);
+
+      for (const row of due.rows) {
+        const state = (row.rotation_state ?? row.matchday_state) as RotationState | undefined;
+        if (!state || remainingTimeMs(state, now) > 0) continue;
+        const expired = expireRotationTimer(state, now);
+        if (expired.games.length === state.games.length) continue;
+        const keyValue = target.key === 'id' ? row.id : row.slug;
+        if (!keyValue) continue;
+        const updateSql = 'UPDATE ' + target.table + ' SET ' + target.stateColumn + '=$1' +
+          target.updatedAt + ' WHERE ' + target.key + '=$2';
+        await client.query(updateSql, [JSON.stringify(expired), keyValue]);
+        expiredCount += 1;
+      }
+      await client.query('COMMIT');
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+  return expiredCount;
+}
+
+export function startMatchdayTimerWorker(intervalMs = 1_000) {
+  let running = false;
+  const tick = async () => {
+    if (running) return;
+    running = true;
+    try {
+      await processExpiredMatchdayTimers();
+    } catch (error) {
+      console.error('Matchday timer worker failed; it will retry on the next interval.', error);
+    } finally {
+      running = false;
+    }
+  };
+  void tick();
+  const interval = setInterval(() => { void tick(); }, intervalMs);
+  interval.unref();
+  return () => clearInterval(interval);
+}
+
 app.get('/api/health', async (_req, res, next) => {
   try {
     await pool.query('SELECT 1');
