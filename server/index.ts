@@ -358,10 +358,11 @@ app.post('/api/sessions/:slug/matchday', async (req, res, next) => {
       }),
     }));
     const resultToken = randomBytes(32).toString('base64url');
+    const startedAt = await getDatabaseNow(client);
     const rotationState = createRotationState(teams.map((team) => team.id), {
       goalsToWin: input.goalsToWin,
       durationSeconds: input.durationMinutes * 60,
-    });
+    }, startedAt.toISOString());
     const updated = await client.query(
       'UPDATE match_sessions SET matchday_teams=$1, matchday_state=$2, matchday_result_token_hash=$3, updated_at=NOW() WHERE slug=$4 RETURNING *',
       [JSON.stringify(teams), JSON.stringify(rotationState), hashToken(resultToken), req.params.slug],
@@ -780,9 +781,11 @@ app.post('/api/communities/:slug/matches', async (req, res, next) => {
     }));
     const matchId = randomUUID();
     const resultToken = randomBytes(32).toString('base64url');
+    const startedAt = await pool.query('SELECT NOW() AS now');
+    const rotationState = createRotationState(teams.map((team) => team.id), { goalsToWin: input.goalsToWin, durationSeconds: input.durationMinutes * 60 }, new Date(startedAt.rows[0].now).toISOString());
     const result = await pool.query(
       'INSERT INTO community_matches (id, community_id, title, teams, created_by_member_id, result_token_hash, rotation_state) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, title, teams, winning_team_id, rotation_state, created_at, completed_at',
-      [matchId, community.rows[0].id, input.title, JSON.stringify(teams), input.createdByMemberId, hashToken(resultToken), JSON.stringify(createRotationState(teams.map((team) => team.id), { goalsToWin: input.goalsToWin, durationSeconds: input.durationMinutes * 60 }))],
+      [matchId, community.rows[0].id, input.title, JSON.stringify(teams), input.createdByMemberId, hashToken(resultToken), JSON.stringify(rotationState)],
     );
     res.status(201).json({ match: result.rows[0], resultToken });
   } catch (error) { next(error); }
