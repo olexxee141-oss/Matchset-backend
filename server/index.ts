@@ -241,12 +241,14 @@ export async function processExpiredMatchdayTimers(now = new Date()): Promise<nu
         ' + make_interval(secs => COALESCE((' + target.stateColumn + "->>'durationSeconds')::integer, 600)) <= $1" +
         ' ORDER BY (' + target.stateColumn + "->>'timerStartedAt')::timestamptz" +
         ' LIMIT 100 FOR UPDATE SKIP LOCKED';
-      const due = await client.query<ExpirableMatchdayRow>(sql, [now]);
+      const clock = await client.query('SELECT NOW() AS now');
+      const databaseNow = new Date(clock.rows[0].now);
+      const due = await client.query(sql, [databaseNow]);
 
       for (const row of due.rows) {
         const state = (row.rotation_state ?? row.matchday_state) as RotationState | undefined;
-        if (!state || remainingTimeMs(state, now) > 0) continue;
-        const expired = expireRotationTimer(state, now);
+        if (!state || remainingTimeMs(state, databaseNow) > 0) continue;
+        const expired = expireRotationTimer(state, databaseNow);
         if (expired.games.length === state.games.length) continue;
         const keyValue = target.key === 'id' ? row.id : row.slug;
         if (!keyValue) continue;
