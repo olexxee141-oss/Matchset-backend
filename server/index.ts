@@ -61,9 +61,13 @@ const communitySchema = z.object({
   creatorName: z.string().trim().min(2).max(40),
 });
 const memberSchema = z.object({ name: z.string().trim().min(2).max(40), ownerToken: z.string().min(20) });
+const guestNameSchema = z.string().trim().min(2).max(40);
+const savedGuestSchema = z.object({ name: guestNameSchema, ownerToken: z.string().min(20) });
 const matchSchema = z.object({
   title: z.string().trim().min(2).max(80),
-  memberIds: z.array(z.string().uuid()).min(4).max(500),
+  memberIds: z.array(z.string().uuid()).max(500).default([]),
+  guestIds: z.array(z.string().uuid()).max(500).default([]),
+  oneMatchGuests: z.array(guestNameSchema).max(100).default([]),
   playersPerTeam: z.number().int().min(2).max(20),
   createdByMemberId: z.string().uuid(),
   ownerToken: z.string().min(20),
@@ -426,23 +430,90 @@ app.put('/api/communities/:slug/tournaments/:tournamentId/groups', async (req, r
   } finally { client.release(); }
 });
 
+// Saved guests are reusable community-scoped participants, not memberships. They
+// have no role, login, admin token, or tournament eligibility.
+app.get('/api/communities/:slug/guests', async (req, res, next) => {
+  try {
+    const community = await pool.query('SELECT id FROM communities WHERE slug=$1', [req.params.slug]);
+    if (!community.rowCount) return res.status(404).json({ error: 'Community not found.' });
+    const guests = await pool.query(
+      "SELECT id, display_name AS name, created_at AS \"createdAt\" FROM community_guests WHERE community_id=$1 AND status='ACTIVE' ORDER BY display_name, created_at",
+      [community.rows[0].id],
+    );
+    res.json({ guests: guests.rows });
+  } catch (error) { next(error); }
+});
+
+app.post('/api/communities/:slug/guests', async (req, res, next) => {
+  try {
+    const input = savedGuestSchema.parse(req.body);
+    const community = await pool.query('SELECT id, owner_token_hash FROM communities WHERE slug=$1', [req.params.slug]);
+    if (!community.rowCount) return res.status(404).json({ error: 'Community not found.' });
+    if (!tokenMatches(input.ownerToken, community.rows[0].owner_token_hash)) return res.status(403).json({ error: 'Only the community organiser can manage saved guests.' });
+    const guest = await pool.query(
+      "INSERT INTO community_guests (id, community_id, display_name) VALUES ($1,$2,$3) RETURNING id, display_name AS name, created_at AS \"createdAt\"",
+      [randomUUID(), community.rows[0].id, input.name],
+    );
+    res.status(201).json({ guest: guest.rows[0] });
+  } catch (error) { next(error); }
+});
+
+app.delete('/api/communities/:slug/guests/:guestId', async (req, res, next) => {
+  try {
+    const input = adminRoleSchema.parse(req.body);
+    const community = await pool.query('SELECT id, owner_token_hash FROM communities WHERE slug=$1', [req.params.slug]);
+    if (!community.rowCount) return res.status(404).json({ error: 'Community not found.' });
+    if (!tokenMatches(input.ownerToken, community.rows[0].owner_token_hash)) return res.status(403).json({ error: 'Only the community organiser can archive saved guests.' });
+    const archived = await pool.query(
+      "UPDATE community_guests SET status='ARCHIVED' WHERE id=$1 AND community_id=$2 AND status='ACTIVE' RETURNING id",
+      [req.params.guestId, community.rows[0].id],
+    );
+    if (!archived.rowCount) return res.status(404).json({ error: 'Active saved guest not found.' });
+    res.json({ archived: true });
+  } catch (error) { next(error); }
+});
+
 app.post('/api/communities/:slug/matches', async (req, res, next) => {
   try {
     const input = matchSchema.parse(req.body);
     const community = await pool.query('SELECT id, owner_token_hash FROM communities WHERE slug=$1', [req.params.slug]);
     if (!community.rowCount) return res.status(404).json({ error: 'Community not found.' });
     if (!tokenMatches(input.ownerToken, community.rows[0].owner_token_hash)) return res.status(403).json({ error: 'Only the community organiser can create matches.' });
+    const memberIds = input.memberIds;
+    const guestIds = input.guestIds;
+    if (new Set(memberIds).size !== memberIds.length || new Set(guestIds).size !== guestIds.length
+      || memberIds.some((id) => guestIds.includes(id))) {
+      return res.status(400).json({ error: 'A participant can only be selected once.' });
+    }
     const membersResult = await pool.query(
-      'SELECT id, display_name, member_code FROM community_members WHERE community_id=$1 AND id = ANY($2::uuid[])',
-      [community.rows[0].id, input.memberIds],
+      'SELECT id, display_name FROM community_members WHERE community_id=$1 AND status=\'ACTIVE\' AND id = ANY($2::uuid[])',
+      [community.rows[0].id, memberIds],
     );
-    if (membersResult.rowCount !== input.memberIds.length) return res.status(400).json({ error: 'Every selected player must belong to this community.' });
-    if (!membersResult.rows.some((member: any) => member.id === input.createdByMemberId)) return res.status(400).json({ error: 'The match organiser must be a member of this community.' });
-    if (Math.ceil(membersResult.rowCount / input.playersPerTeam) < 2) return res.status(400).json({ error: 'Add enough players to create at least two teams.' });
-    const distributed = distributeItems(membersResult.rows as Array<{ id: string; display_name: string }>, input.playersPerTeam);
+    if (membersResult.rowCount !== memberIds.length) return res.status(400).json({ error: 'Every selected member must belong to this community and be active.' });
+    const savedGuestsResult = await pool.query(
+      "SELECT id, display_name FROM community_guests WHERE community_id=$1 AND status='ACTIVE' AND id = ANY($2::uuid[])",
+      [community.rows[0].id, guestIds],
+    );
+    if (savedGuestsResult.rowCount !== guestIds.length) return res.status(400).json({ error: 'Every saved guest must belong to this community and be active.' });
+    if (!membersResult.rows.some((member: any) => member.id === input.createdByMemberId)) return res.status(400).json({ error: 'The match organiser must be an active member of this community.' });
+    const oneMatchGuests = input.oneMatchGuests.map((name) => ({ id: randomUUID(), name, participantType: 'GUEST' as const }));
+    const participants = [
+      ...membersResult.rows.map((member: any) => ({ id: member.id, name: member.display_name, participantType: 'MEMBER' as const })),
+      ...savedGuestsResult.rows.map((guest: any) => ({ id: guest.id, name: guest.display_name, participantType: 'GUEST' as const })),
+      ...oneMatchGuests,
+    ];
+    if (participants.length < 4 || Math.ceil(participants.length / input.playersPerTeam) < 2) {
+      return res.status(400).json({ error: 'Add at least four participants to create two teams.' });
+    }
+    if (participants.length > 500) return res.status(400).json({ error: 'A match cannot contain more than 500 participants.' });
+    const distributed = distributeItems(participants, input.playersPerTeam);
     const teams = distributed.map((team) => ({
       id: team.id,
-      players: team.players.map((member) => ({ id: member.id, name: member.display_name })),
+      players: team.players.map((player: any) => ({
+        id: player.id,
+        name: player.name,
+        participantType: player.participantType,
+      })),
     }));
     const matchId = randomUUID();
     const resultToken = randomBytes(32).toString('base64url');
