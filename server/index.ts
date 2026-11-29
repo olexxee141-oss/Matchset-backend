@@ -224,9 +224,7 @@ async function readTournaments(communityId: string): Promise<Array<{ id: string;
   return [...tournaments.values()];
 }
 
-type ExpirableMatchdayRow = { id: string; slug?: string; rotation_state?: RotationState; matchday_state?: RotationState };
-
-export async function processExpiredMatchdayTimers(now = new Date()): Promise<number> {
+export async function processExpiredMatchdayTimers(): Promise<number> {
   const targets = [
     { table: 'community_matches', key: 'id', stateColumn: 'rotation_state', updatedAt: '' },
     { table: 'match_sessions', key: 'slug', stateColumn: 'matchday_state', updatedAt: ', updated_at=NOW()' },
@@ -907,9 +905,9 @@ app.post('/api/communities/:slug/matches/:matchId/rotation/timer', async (req, r
       await client.query('COMMIT');
       return res.json({ match: expired.rows[0], timerExpired: true });
     }
-    if (input.action === 'PAUSE') nextState = pauseRotationTimer(nextState);
-    if (input.action === 'RESUME') nextState = resumeRotationTimer(nextState);
-    if (input.action === 'TICK') nextState = expireRotationTimer(nextState);
+    if (input.action === 'PAUSE') nextState = pauseRotationTimer(nextState, now);
+    if (input.action === 'RESUME') nextState = resumeRotationTimer(nextState, now);
+    if (input.action === 'TICK') nextState = expireRotationTimer(nextState, now);
     const updated = await client.query('UPDATE community_matches SET rotation_state=$1 WHERE id=$2 RETURNING id,title,teams,winning_team_id,rotation_state,created_at,completed_at', [JSON.stringify(nextState), match.id]);
     await client.query('COMMIT');
     res.json({ match: updated.rows[0] });
